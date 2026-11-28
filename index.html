@@ -79,7 +79,7 @@ button.small{padding:6px 10px;font-size:.85rem}
 </div>
 <label for="files">Receipt images or PDFs</label>
 <input id="files" type="file" accept="image/*,application/pdf" multiple>
-<p class="hint">The form has 7 date columns, so one claim can cover up to 7 different dates.</p>
+<p class="hint">Each form page holds 7 dates. More dates continue on extra form pages automatically.</p>
 <p class="err" id="addErr"></p>
 <button id="add">Add expense</button>
 </section>
@@ -88,6 +88,8 @@ button.small{padding:6px 10px;font-size:.85rem}
 <h2>3. Your claim</h2>
 <div id="list"><p class="hint">No expenses yet.</p></div>
 <div id="totals"></div>
+<p class="hint" id="draftNote"></p>
+<button class="ghost small" id="clear" style="margin-top:8px">Start a new claim</button>
 </section>
 
 <section>
@@ -118,7 +120,7 @@ F.forEach(k=>$(k).addEventListener("input",()=>{saveProfile();if(k==="cc"&&!$("e
 $("remember").addEventListener("change",saveProfile);
 loadProfile();
 
-function render(){
+function render0(){
   const L=$("list");
   if(!entries.length){L.innerHTML='<p class="hint">No expenses yet.</p>';$("totals").innerHTML="";return}
   L.innerHTML="";
@@ -138,6 +140,26 @@ function render(){
   const t=totalsByCur();
   $("totals").innerHTML=Object.entries(t).map(([c,v])=>`<div class="tot"><span>Total ${c.replace(/[<>&]/g,"")}</span><span class="amt">${money(v)}</span></div>`).join("");
 }
+function render(){render0();saveDraft()}
+let draftReady=false;
+function idb(){return new Promise((res,rej)=>{const r=indexedDB.open("ter-draft",1);r.onupgradeneeded=()=>r.result.createObjectStore("kv");r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)})}
+async function dbSet(k,v){const d=await idb();return new Promise((res,rej)=>{const t=d.transaction("kv","readwrite");t.objectStore("kv").put(v,k);t.oncomplete=()=>res();t.onerror=()=>rej(t.error)})}
+async function dbGet(k){const d=await idb();return new Promise((res,rej)=>{const r=d.transaction("kv").objectStore("kv").get(k);r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)})}
+async function saveDraft(){
+  if(!draftReady)return;
+  try{await dbSet("draft",{entries});$("draftNote").textContent=entries.length?"Draft saved on this device. You can close this page and add more later.":""}
+  catch(e){$("draftNote").textContent="This browser could not save the draft."}
+}
+async function loadDraft(){
+  try{const d=await dbGet("draft");if(d&&d.entries&&d.entries.length){entries=d.entries;uid=Math.max(...entries.map(e=>e.id));render0();$("draftNote").textContent="Draft restored: "+entries.length+" expense"+(entries.length>1?"s":"")+". Receipts are still attached."}}
+  catch(e){}
+  draftReady=true;
+}
+let clr=null;
+$("clear").onclick=()=>{
+  if(!clr){$("clear").textContent="Tap again to delete this draft";clr=setTimeout(()=>{clr=null;$("clear").textContent="Start a new claim"},4000);return}
+  clearTimeout(clr);clr=null;$("clear").textContent="Start a new claim";entries=[];render();$("draftNote").textContent="Started a new claim.";
+};
 const sorted=()=>[...entries].sort((a,b)=>a.item-b.item||a.date.localeCompare(b.date));
 function totalsByCur(){const t={};entries.forEach(e=>t[e.cur]=(t[e.cur]||0)+e.amt);return t}
 
@@ -185,12 +207,12 @@ async function build(){
   const bg=await doc.embedPng(Uint8Array.from(atob(FORM_B64),c=>c.charCodeAt(0)));
   doc.addPage([612,792]).drawImage(bg,{x:46,y:456,width:406,height:282});
   const font=await doc.embedFont(StandardFonts.Helvetica),bold=await doc.embedFont(StandardFonts.HelveticaBold);
-  const W=595,H=842,M=40,pg=doc.getPage(0),PH=pg.getHeight(),ink=rgb(.05,.1,.5);
+  const W=595,H=842,M=40,PH=792,ink=rgb(.05,.1,.5);let pg=doc.getPage(0);
   const order=sorted();
   const wrap=(s,f,sz,w)=>{const o=[];let l="";s.split(/\s+/).forEach(wd=>{const t=l?l+" "+wd:wd;if(f.widthOfTextAtSize(t,sz)>w&&l){o.push(l);l=wd}else l=t});if(l)o.push(l);return o};
   const put=(s,x,y0,w,h,o={})=>{
-    s=clean(s).trim();if(!s)return;const f=o.bold?bold:font;let sz=o.max||5,ls;
-    for(;;sz-=.2){ls=wrap(s,f,sz,w-2);if(ls.length*sz*1.12<=h||sz<=2.6)break}
+    s=clean(s).trim();if(!s)return;const f=o.bold?bold:font;let sz=Math.min(o.max||5,3.12),ls;
+    for(;;sz-=.2){ls=wrap(s,f,sz,w-2);if(ls.length*sz*1.12<=h||sz<=2.3)break}
     const mx=Math.max(1,Math.floor(h/(sz*1.12)));
     if(ls.length>mx){ls=ls.slice(0,mx);ls[mx-1]=ls[mx-1].slice(0,-2)+".."}
     const top=y0+(h-ls.length*sz*1.12)/2;
@@ -198,6 +220,12 @@ async function build(){
   };
   const wipe=(x,y0,w,h)=>pg.drawRectangle({x,y:PH-y0-h,width:w,height:h,color:rgb(1,1,1)});
   const v=k=>$(k).value.trim();
+  const allDates=[...new Set(entries.map(e=>e.date))].sort(),chunks=[];
+  for(let i=0;i<allDates.length;i+=7)chunks.push(allDates.slice(i,i+7));
+  const curs=[...new Set(entries.map(e=>e.cur))],grandAll=entries.reduce((a,e)=>a+e.amt,0);
+  chunks.forEach((dates,pi)=>{
+    if(pi>0){pg=doc.addPage([612,792]);pg.drawImage(bg,{x:46,y:456,width:406,height:282})}
+    const E=entries.filter(e=>dates.includes(e.date));
   wipe(120.8,88.4,163.8,10.2);
   put(v("name"),120.2,65.2,120,11.6);
   put(v("email"),120.2,76.8,120,5.7);
@@ -209,15 +237,13 @@ async function build(){
   put(v("accNo"),329.5,93.5,117.7,5.5);
   put(new Date().toLocaleDateString("en-AU"),120.2,99.0,60,5.5);
   put(v("name"),199.8,300.5,62.7,7);
-  const dates=[...new Set(entries.map(e=>e.date))].sort();
-  if(dates.length>7)throw new Error("The TER form has 7 date columns. Split this claim into two PDFs of up to 7 dates each.");
   const cx=[240.2,262.5,285.0,307.2,329.5,351.8,374.2,396.5];
   const RY=[116.5,121.8,127.0,132.2,137.5,142.8,148.0,153.2,158.8,164.0,169.2,174.5,179.8,185.0];
   dates.forEach((d,i)=>put(d.slice(8)+"/"+d.slice(5,7),cx[i],99.0,cx[i+1]-cx[i],5.5,{center:true,max:4}));
   const uniq=a=>[...new Set(a.filter(Boolean))];
   let grand=0;
   for(let n=1;n<=13;n++){
-    const es=entries.filter(e=>e.item===n);if(!es.length)continue;
+    const es=E.filter(e=>e.item===n);if(!es.length)continue;
     const y0=RY[n-1],h=RY[n]-RY[n-1];let tot=0;
     dates.forEach((d,i)=>{const ds=es.filter(e=>e.date===d);if(!ds.length)return;const s=ds.reduce((a,e)=>a+e.amt,0);tot+=s;put(money(s),cx[i],y0,cx[i+1]-cx[i],h,{right:true,max:4.2})});
     put(uniq(es.map(e=>e.desc)).join("; "),162.5,y0,77.7,h,{max:4});
@@ -226,10 +252,15 @@ async function build(){
     wipe(433.6,y0+.5,13.2,h-1);put("$"+money(tot),433,y0,14.2,h,{right:true,max:3.6});
     grand+=tot;
   }
-  if(uniq(entries.map(e=>e.cur)).length===1){
+  if(uniq(E.map(e=>e.cur)).length===1){
     wipe(433.6,185.5,13.2,4.2);put("$"+money(grand),433,185.0,14.2,5.1,{right:true,max:3.6,bold:true});
     wipe(433.6,195.9,13.2,4.4);put("$"+money(grand),433,195.4,14.2,5.4,{right:true,max:3.6,bold:true});
   }
+    if(chunks.length>1){
+      put("Page "+(pi+1)+" of "+chunks.length+" - this claim continues on the next page",46,45,260,7,{bold:true});
+      if(curs.length===1)put("Total of all pages: $"+money(grandAll),46,328,200,7,{bold:true});
+    }
+  });
   const target=+$("size").value*1024;
   const allF=entries.flatMap(e=>e.files);
   const nImg=allF.filter(f=>!isPdfFile(f)).length;
@@ -293,6 +324,7 @@ $("make").onclick=async()=>{
   }catch(e){out.textContent=(e&&e.message)||"Could not build the PDF."}
   btn.disabled=false;btn.textContent="Build combined PDF";
 };
+loadDraft();
 </script>
 </body>
 </html>
